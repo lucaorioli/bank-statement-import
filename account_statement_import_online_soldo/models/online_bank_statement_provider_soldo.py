@@ -17,7 +17,7 @@ from markupsafe import Markup
 
 from odoo import api, fields, models
 from odoo.exceptions import UserError
-from odoo.tools import float_compare, format_date, format_datetime, plaintext2html
+from odoo.tools import format_date, format_datetime, plaintext2html
 
 _logger = logging.getLogger(__name__)
 
@@ -434,52 +434,87 @@ class OnlineBankStatementProviderSoldo(models.Model):
             )
 
     def _soldo_update_statement_line(self, statement_line, transaction):
-        """Write the new values of the transaction on its statement line, and log
-        them in the chatter of its journal entry when the details shown there
-        change: Soldo also changes a transaction for internal values only, for
-        instance when a file is attached.
+        """Write the new values of the transaction on its statement line and on
+        its fee line, and log them in the chatter of its journal entry when the
+        details shown there change: Soldo also changes a transaction for internal
+        values only, for instance when a file is attached.
 
         The label, the amounts and the partner of a reconciled line are kept:
-        changing them would rewrite its journal entry.
+        changing them would rewrite its journal entry. When one of the two lines
+        is reconciled and its amount changed, both keep their amount: their sum
+        is the amount of the transaction.
         """
         provider = self._soldo_details_provider()
         old_details = provider._soldo_details_body(
             statement_line, json.loads(statement_line.raw_data or "{}")
         )
-        line = self._soldo_transaction_to_lines(transaction)[0]
+        line, *fee_lines = self._soldo_transaction_to_lines(transaction)
+        fee = fee_lines[0] if fee_lines else {}
+        fee_import_id = next(
+            iter(self._soldo_unique_import_ids([f"{transaction['id']}-FEE"]))
+        )
+        fee_line = statement_line.search([("unique_import_id", "=", fee_import_id)])
+        warnings = [
+            self.env._(
+                "%(line)s: the amount is now %(amount)s, but the line is reconciled.",
+                line=changed_line.display_name,
+                amount=amount,
+            )
+            for changed_line, amount in (
+                (statement_line, line["amount"]),
+                (fee_line, fee.get("amount", 0.0)),
+            )
+            if self._soldo_is_locked(changed_line)
+            and changed_line.currency_id.compare_amounts(changed_line.amount, amount)
+        ]
         values = {
             key: line.get(key) or False
             for key in ("ref", "partner_name", "transaction_type", "narration")
         }
         values["raw_data"] = line["raw_data"]
-        accounting_values = {
-            "payment_ref": line["payment_ref"],
-            "amount": line["amount"],
-            "foreign_currency_id": line.get("foreign_currency_id", False),
-            "amount_currency": line.get("amount_currency", 0.0),
-        }
-        # A partner chosen by hand stays, unless the supplier is found now
-        if line.get("partner_id"):
-            accounting_values["partner_id"] = line["partner_id"]
-        warning = False
-        if not statement_line.is_reconciled:
-            values.update(accounting_values)
-        elif float_compare(
-            statement_line.amount,
-            line["amount"],
-            precision_rounding=statement_line.currency_id.rounding,
-        ):
-            warning = self.env._(
-                "%(line)s: the amount is now %(amount)s, but the line is reconciled.",
-                line=statement_line.display_name,
-                amount=line["amount"],
-            )
+        if not self._soldo_is_locked(statement_line):
+            values["payment_ref"] = line["payment_ref"]
+            # A partner chosen by hand stays, unless the supplier is found now
+            if line.get("partner_id"):
+                values["partner_id"] = line["partner_id"]
+            if not warnings:
+                values.update(
+                    amount=line["amount"],
+                    foreign_currency_id=line.get("foreign_currency_id", False),
+                    amount_currency=line.get("amount_currency", 0.0),
+                )
         statement_line.write(values)
+        if fee_line:
+            fee_values = {"raw_data": line["raw_data"]}
+            if not self._soldo_is_locked(fee_line):
+                if fee:
+                    fee_values["payment_ref"] = fee["payment_ref"]
+                if not warnings:
+                    # The line of a fee that is no longer there stays, at zero
+                    fee_values["amount"] = fee.get("amount", 0.0)
+            fee_line.write(fee_values)
+        elif fee and not warnings:
+            statement_line.create(
+                {
+                    **fee,
+                    "date": statement_line.date,
+                    "journal_id": statement_line.journal_id.id,
+                    "statement_id": statement_line.statement_id.id,
+                    "unique_import_id": fee_import_id,
+                }
+            )
         if provider._soldo_details_body(statement_line, transaction) != old_details:
             provider._soldo_post_details(
                 statement_line, title=provider.env._("Soldo transaction updated")
             )
-        return warning
+        return " ".join(warnings)
+
+    def _soldo_is_locked(self, statement_line):
+        """Whether the line is reconciled. Odoo also gives as reconciled the
+        lines at zero, that can still change."""
+        return statement_line.is_reconciled and not statement_line.currency_id.is_zero(
+            statement_line.amount
+        )
 
     def _soldo_transaction_ids(self, data):
         """Ids of the transactions of the lines, without their fee lines."""
