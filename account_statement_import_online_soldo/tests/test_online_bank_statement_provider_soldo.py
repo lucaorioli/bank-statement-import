@@ -230,10 +230,55 @@ class TestOnlineBankStatementProviderSoldo(BaseCommon):
             datetime(2026, 3, 13),
         )
         payment, fee = lines
+        self.assertEqual(payment["unique_import_id"], "T1")
         self.assertEqual(fee["unique_import_id"], "T1-FEE")
+        # The amount of Soldo includes the fee
+        self.assertEqual(payment["amount"], -50.5)
         self.assertEqual(fee["amount"], -1.5)
+        self.assertEqual(payment["amount"] + fee["amount"], -52.0)
         self.assertEqual(fee["partner_name"], "Soldo")
         self.assertEqual(fee["date"], payment["date"])
+
+    def test_fee_withdrawal(self):
+        lines, _calls = self._obtain_lines(
+            [
+                soldo_transaction(
+                    "T1",
+                    category="Withdrawal",
+                    amount=252.5,
+                    tx_amount=250.0,
+                    fee_amount=2.5,
+                    fee_currency="EUR",
+                )
+            ],
+            datetime(2026, 3, 12),
+            datetime(2026, 3, 13),
+        )
+        payment, fee = lines
+        self.assertEqual(payment["amount"], -250.0)
+        self.assertEqual(fee["amount"], -2.5)
+        self.assertNotIn("foreign_currency_id", payment)
+
+    def test_fee_foreign_currency(self):
+        self.usd.active = True
+        lines, _calls = self._obtain_lines(
+            [
+                soldo_transaction(
+                    "T1",
+                    amount=52.0,
+                    tx_amount=56.3,
+                    tx_amount_currency="USD",
+                    fee_amount=1.0,
+                    fee_currency="EUR",
+                )
+            ],
+            datetime(2026, 3, 12),
+            datetime(2026, 3, 13),
+        )
+        payment, fee = lines
+        self.assertEqual(payment["amount"], -51.0)
+        self.assertEqual(payment["amount_currency"], -56.3)
+        self.assertEqual(fee["amount"], -1.0)
 
     def test_intervals_and_pages(self):
         transactions = [soldo_transaction(f"T{index}") for index in range(5)]
@@ -398,8 +443,9 @@ class TestOnlineBankStatementProviderSoldo(BaseCommon):
             [("journal_id", "=", self.journal.id)]
         )
         self.assertEqual(len(lines), 2)
-        line = lines.filtered(lambda line: line.amount == -52.0)
+        line = lines.filtered(lambda line: line.amount == -50.5)
         self.assertEqual(line.partner_name, "FUEL STATION")
+        self.assertEqual(sum(lines.mapped("amount")), -52.0)
         # The details of the transaction are logged once in the chatter of the
         # journal entry of the transaction, not on the fee
         messages = line.move_id.message_ids.filtered(

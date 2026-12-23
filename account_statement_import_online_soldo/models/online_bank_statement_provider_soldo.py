@@ -163,9 +163,16 @@ class OnlineBankStatementProviderSoldo(models.Model):
         label = merchant.get("name") or transaction.get("category") or transaction["id"]
         invoice = transaction.get("invoice") or {}
         transaction_ref = transaction.get("tx_id") or transaction["id"]
+        fee = abs(float(transaction.get("fee_amount") or 0.0))
+        if transaction.get("fee_currency") not in (
+            None,
+            transaction.get("amount_currency"),
+        ):
+            fee = 0.0
+        # The amount of Soldo includes the fee, that goes on its own line
         line = {
             "date": date,
-            "amount": sign * float(transaction.get("amount") or 0.0),
+            "amount": sign * float(transaction.get("amount") or 0.0) + fee,
             "payment_ref": label,
             # The invoice number, when the card user entered it, is what the
             # line is reconciled with
@@ -181,13 +188,11 @@ class OnlineBankStatementProviderSoldo(models.Model):
             line["partner_id"] = partner.id
         line.update(self._soldo_foreign_currency_values(transaction, sign))
         lines = [line]
-        fee = float(transaction.get("fee_amount") or 0.0)
-        fee_currency = transaction.get("fee_currency")
-        if fee and fee_currency in (None, transaction.get("amount_currency")):
+        if fee:
             lines.append(
                 {
                     "date": date,
-                    "amount": -abs(fee),
+                    "amount": -fee,
                     "payment_ref": self.env._("Soldo fee: %(label)s", label=label),
                     "ref": transaction_ref,
                     "partner_name": "Soldo",

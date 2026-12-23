@@ -49,7 +49,8 @@ Each transaction becomes a line with:
   other than the one of the wallet;
 - the whole transaction, as returned by Soldo, in the raw data.
 
-A transaction with a fee gives a second line, with the fee.
+A transaction with a fee gives two lines: the amount without the fee,
+and the fee.
 
 The details of the transaction (card, merchant, merchant category,
 expense category, invoice details, VAT rate and amount, lists, notes,
