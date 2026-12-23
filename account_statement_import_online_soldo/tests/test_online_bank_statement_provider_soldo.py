@@ -230,10 +230,55 @@ class TestOnlineBankStatementProviderSoldo(BaseCommon):
             datetime(2026, 3, 13),
         )
         payment, fee = lines
+        self.assertEqual(payment["unique_import_id"], "T1")
         self.assertEqual(fee["unique_import_id"], "T1-FEE")
+        # The amount of Soldo includes the fee
+        self.assertEqual(payment["amount"], -50.5)
         self.assertEqual(fee["amount"], -1.5)
+        self.assertEqual(payment["amount"] + fee["amount"], -52.0)
         self.assertEqual(fee["partner_name"], "Soldo")
         self.assertEqual(fee["date"], payment["date"])
+
+    def test_fee_withdrawal(self):
+        lines, _calls = self._obtain_lines(
+            [
+                soldo_transaction(
+                    "T1",
+                    category="Withdrawal",
+                    amount=252.5,
+                    tx_amount=250.0,
+                    fee_amount=2.5,
+                    fee_currency="EUR",
+                )
+            ],
+            datetime(2026, 3, 12),
+            datetime(2026, 3, 13),
+        )
+        payment, fee = lines
+        self.assertEqual(payment["amount"], -250.0)
+        self.assertEqual(fee["amount"], -2.5)
+        self.assertNotIn("foreign_currency_id", payment)
+
+    def test_fee_foreign_currency(self):
+        self.usd.active = True
+        lines, _calls = self._obtain_lines(
+            [
+                soldo_transaction(
+                    "T1",
+                    amount=52.0,
+                    tx_amount=56.3,
+                    tx_amount_currency="USD",
+                    fee_amount=1.0,
+                    fee_currency="EUR",
+                )
+            ],
+            datetime(2026, 3, 12),
+            datetime(2026, 3, 13),
+        )
+        payment, fee = lines
+        self.assertEqual(payment["amount"], -51.0)
+        self.assertEqual(payment["amount_currency"], -56.3)
+        self.assertEqual(fee["amount"], -1.0)
 
     def test_intervals_and_pages(self):
         transactions = [soldo_transaction(f"T{index}") for index in range(5)]
@@ -398,8 +443,9 @@ class TestOnlineBankStatementProviderSoldo(BaseCommon):
             [("journal_id", "=", self.journal.id)]
         )
         self.assertEqual(len(lines), 2)
-        line = lines.filtered(lambda line: line.amount == -52.0)
+        line = lines.filtered(lambda line: line.amount == -50.5)
         self.assertEqual(line.partner_name, "FUEL STATION")
+        self.assertEqual(sum(lines.mapped("amount")), -52.0)
         # The details of the transaction are logged once in the chatter of the
         # journal entry of the transaction, not on the fee
         messages = line.move_id.message_ids.filtered(
@@ -679,6 +725,94 @@ class TestOnlineBankStatementProviderSoldo(BaseCommon):
         self.assertIn("Cancelled", message)
         # A new transaction is not created
         self.assertFalse(self._statement_line("T5"))
+
+    def _update_transaction(self, transaction, reconciled=None):
+        """Pull a transaction changed in Soldo, with a line kept reconciled."""
+        StatementLine = type(self.env["account.bank.statement.line"])
+        compute_is_reconciled = StatementLine._compute_is_reconciled
+
+        def keep_reconciled(lines):
+            compute_is_reconciled(lines)
+            if reconciled:
+                (lines & reconciled).is_reconciled = True
+
+        if reconciled:
+            reconciled.is_reconciled = True
+        mock, _calls = self._mock_update_api([], [transaction])
+        with (
+            mock,
+            patch.object(StatementLine, "_compute_is_reconciled", keep_reconciled),
+        ):
+            self.provider._pull(datetime(2026, 3, 20), datetime(2026, 3, 21))
+
+    def _pull_transaction(self, **values):
+        self.provider.soldo_update_lines = True
+        mock, _calls = self._mock_update_api([soldo_transaction("T1", **values)], [])
+        with mock:
+            self.provider._pull(datetime(2026, 3, 12), datetime(2026, 3, 13))
+        return self._statement_line("T1")
+
+    def test_update_fee(self):
+        payment = self._pull_transaction(amount=52.0, tx_amount=50.0, fee_amount=2.0)
+        fee = self._statement_line("T1-FEE")
+        self.assertEqual((payment.amount, fee.amount), (-50.0, -2.0))
+        # The fee changes
+        self._update_transaction(
+            soldo_transaction(
+                "T1",
+                amount=53.0,
+                tx_amount=50.0,
+                fee_amount=3.0,
+                merchant={"id": 1, "name": "BANK"},
+            )
+        )
+        self.assertEqual((payment.amount, fee.amount), (-50.0, -3.0))
+        self.assertIn("BANK", fee.payment_ref)
+        self.assertEqual(fee.raw_data, payment.raw_data)
+        # The fee is no longer there: its line stays, at zero
+        self._update_transaction(soldo_transaction("T1", amount=50.0, tx_amount=50.0))
+        self.assertEqual((payment.amount, fee.amount), (-50.0, 0.0))
+        # The fee is back
+        self._update_transaction(
+            soldo_transaction("T1", amount=52.0, tx_amount=50.0, fee_amount=2.0)
+        )
+        self.assertEqual((payment.amount, fee.amount), (-50.0, -2.0))
+
+    def test_update_fee_added_later(self):
+        payment = self._pull_transaction()
+        self.assertEqual(payment.amount, -52.0)
+        self.assertFalse(self._statement_line("T1-FEE"))
+        self._update_transaction(soldo_transaction("T1", fee_amount=2.0))
+        fee = self._statement_line("T1-FEE")
+        self.assertEqual((payment.amount, fee.amount), (-50.0, -2.0))
+        self.assertEqual(fee.date, payment.date)
+        self.assertEqual(fee.journal_id, payment.journal_id)
+        self.assertEqual(fee.statement_id, payment.statement_id)
+
+    def test_update_fee_reconciled_payment(self):
+        payment = self._pull_transaction()
+        # The payment would change: no fee line, or the sum would be wrong
+        self._update_transaction(
+            soldo_transaction("T1", fee_amount=2.0), reconciled=payment
+        )
+        self.assertEqual(payment.amount, -52.0)
+        self.assertFalse(self._statement_line("T1-FEE"))
+        self.assertIn("-50.0", str(self.provider.message_ids[:1].body))
+
+    def test_update_fee_reconciled_fee(self):
+        payment = self._pull_transaction(fee_amount=2.0)
+        fee = self._statement_line("T1-FEE")
+        # The amount of the fee does not change: the payment is updated
+        self._update_transaction(
+            soldo_transaction("T1", amount=55.0, fee_amount=2.0), reconciled=fee
+        )
+        self.assertEqual((payment.amount, fee.amount), (-53.0, -2.0))
+        # The amount of the fee changes: both lines keep their amount
+        self._update_transaction(
+            soldo_transaction("T1", amount=60.0, fee_amount=3.0), reconciled=fee
+        )
+        self.assertEqual((payment.amount, fee.amount), (-53.0, -2.0))
+        self.assertIn("-3.0", str(self.provider.message_ids[:1].body))
 
     def test_update_invoice_added_later(self):
         self.provider.soldo_update_lines = True
