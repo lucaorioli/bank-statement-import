@@ -44,7 +44,10 @@ class TestAccountBankAccountStatementImportOnline(common.TransactionCase):
         )
 
         cls.env.user.tz = "UTC"
-        cls.now = fields.Datetime.now()
+        # Use a fixed time at noon UTC to avoid flaky failures when CI runs
+        # near midnight (subtracting 1 hour would cross the day boundary,
+        # creating 2 daily statement periods instead of 1).
+        cls.now = fields.Datetime.now().replace(hour=12, minute=0, second=0)
         cls.AccountAccount = cls.env["account.account"]
         cls.AccountJournal = cls.env["account.journal"]
         cls.OnlineBankStatementProvider = cls.env["online.bank.statement.provider"]
@@ -513,6 +516,22 @@ class TestAccountBankAccountStatementImportOnline(common.TransactionCase):
         self.assertEqual(lines[1].date, date(2020, 4, 18))
         self.assertEqual(lines[2].date, date(2020, 4, 18))
         self.assertEqual(lines[3].date, date(2020, 4, 18))
+
+    def test_wizard_debug_no_data(self):
+        wizard = self.OnlineBankStatementPullWizard.with_context(
+            active_model=self.provider._name,
+            active_id=self.provider.id,
+        ).create(
+            {
+                "date_since": self.now - relativedelta(hours=1),
+                "date_until": self.now,
+            }
+        )
+        with mock.patch(mock_obtain_statement_data, return_value=None) as mock_data:
+            action = wizard.action_debug()
+        mock_data.assert_called_once()
+        debug_wizard = self.env[action["res_model"]].browse(action["res_id"])
+        self.assertEqual(debug_wizard.data, "[]")
 
     def _get_statement_line_data(self, statement_date):
         return [

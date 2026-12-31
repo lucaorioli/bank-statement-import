@@ -235,7 +235,7 @@ class OnlineBankStatementProvider(models.Model):
                     failed_since = statement_date_since
                     break  # Continue with next provider.
                 if debug:
-                    debug_data += data
+                    debug_data += data or []
                 statement_date_since = statement_date_until
             if is_scheduled:
                 provider._schedule_next_run(failed_since=failed_since)
